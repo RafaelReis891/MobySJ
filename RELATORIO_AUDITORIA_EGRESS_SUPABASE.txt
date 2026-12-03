@@ -1,0 +1,187 @@
+AUDITORIA TÉCNICA — EGRESS DO SUPABASE
+Projeto: Ecommerce / Voltzia
+Data da análise: 03/12/2026
+Escopo: leitura estática do código-fonte. Nenhum código, configuração ou banco foi alterado. O único arquivo criado por esta auditoria é este relatório.
+
+1. RESUMO GERAL
+
+O principal candidato a gerar Egress via API do Supabase é o carregamento público de produtos: getProducts() busca todos os produtos ativos/publicados, sem limite ou paginação, e inclui todas as colunas do produto e todas as linhas relacionadas de imagens, especificações e inventário. A consulta é chamada na página inicial e na página Modelos. Em Modelos, mostrar 12 itens por vez é apenas uma limitação de renderização no navegador; a consulta já trouxe todos os registros.
+
+Há ainda consultas administrativas sem paginação para produtos, leads, clientes e vendas. Elas têm potencial de crescer com os dados, mas tendem a ocorrer com menor frequência do que as visitas públicas. A tela de estoque e o formulário de venda reaproveitam uma consulta ampla de produtos, incluindo imagens e especificações que não precisam para suas tabelas.
+
+Cada carregamento de página pública executa também uma consulta às configurações da loja. Como não há cache compartilhado entre páginas HTML, navegar para outra página pode repetir a consulta. No painel, cada página protegida valida usuário e perfil novamente.
+
+As imagens externas cadastradas como URL não são servidas pelo Supabase: o navegador baixa seus bytes diretamente do host externo. O Supabase ainda transfere os dados textuais das linhas product_images (URL, ids, ordenação, etc.) retornadas junto às consultas. O projeto também contém código para upload e remoção de imagens no bucket product-images; esse caminho pode consumir Storage Egress se houver imagens efetivamente salvas nesse bucket e servidas aos visitantes. A análise estática não permite determinar quais URLs estão cadastradas atualmente.
+
+Não é possível atribuir os 0,46 GB observados a uma operação específica apenas pelo código. O painel agregado não informa aqui o volume por endpoint, consulta, resposta, cliente ou objeto de Storage. Portanto, os itens abaixo são fontes potenciais e não uma medição causal do uso já ocorrido. Não foram estimados MB/GB.
+
+2. ARQUIVOS ANALISADOS
+
+- assets/js/config/supabase.js — configuração e seleção do uso do backend público.
+- assets/js/services/supabase.js — criação do cliente, autenticação e busca do perfil.
+- assets/js/services/store.js — consultas, gravações, RPCs, imagens e Edge Function.
+- assets/js/app.js — inicialização e comportamento do site público; contém também código administrativo legado.
+- assets/js/admin.js — páginas atuais do painel administrativo.
+- index.html, modelos.html, modelos copy.html, produto.html, contato.html — páginas públicas e seus pontos de entrada.
+- admin/*.html — pontos de entrada e identificadores de páginas administrativas.
+- supabase/functions/create-lead/index.ts — recebimento e inserção de leads.
+- supabase/functions/_shared/cors.ts — cabeçalhos CORS da função.
+- supabase/migrations/001_initial_schema.sql, 002_admin_auth.sql, 003_storage_and_settings.sql, 004_inventory_operations.sql — schema, autenticação, bucket e função de ajuste de inventário.
+
+A biblioteca supabase-js é importada de CDN em assets/js/services/supabase.js. O download dessa biblioteca vem do jsDelivr, não do Egress do projeto Supabase.
+
+3. MAPEAMENTO DAS OPERAÇÕES SUPABASE
+
+3.1 Cliente e autenticação
+
+- Inicialização: assets/js/services/supabase.js importa createClient e inicializa um cliente quando há URL e chave pública configuradas. O arquivo assets/js/config/supabase.js fornece essa configuração. Nenhum valor de chave ou credencial é reproduzido neste relatório.
+- requireProfile(): chama auth.getUser() e depois profiles.select('*').eq('id', user.id).single(). Executado na entrada de páginas administrativas protegidas. Retorna um usuário e um perfil; volume pequeno, mas repete em cada carregamento de página do painel.
+- signIn(): auth.signInWithPassword() e uma consulta profiles.select('*') para o perfil após o login. Executada quando o usuário envia o formulário de login.
+- auth.signOut(): chamado em saídas explícitas e nos caminhos de erro de perfil/permissão. Resposta pequena e eventual.
+- Também existe atualização de senha/reset no serviço de autenticação; são ações iniciadas pelo usuário, não consultas periódicas.
+- Não foi encontrada subscription Realtime, canal Supabase Realtime, polling ou timer de atualização automática.
+
+3.2 Consultas públicas
+
+- getSettings() — assets/js/services/store.js: settings.select('key,value'), sem filtro. Chamado no início de assets/js/app.js em todas as páginas públicas que carregam esse módulo: início, Modelos, detalhe do produto e contato. Retorna as configurações em linhas pequenas. Frequência provável: uma vez por carregamento de página, repetida ao navegar/recarregar. Não há cache visível.
+- getProducts() — products.select('*, categories(name), brands(name), product_images(*), product_specifications(*), inventory(*)'), filtrando ativos/publicados e ordenando por created_at. Sem limit/range/paginação.
+  - index.html / home: uma chamada e o código usa até três cards; no entanto recebe o catálogo inteiro primeiro.
+  - modelos.html e modelos copy.html / catalog: uma chamada. A renderização em lotes não reduz os dados já transferidos do Supabase.
+  - Retorno variável e dependente do cadastro: todos os campos das linhas de produtos e categorias de imagem, especificação e inventário relacionadas. Cada produto pode acrescentar diversas linhas de imagem e especificação.
+- getProductById(id) — produto.select com as mesmas relações amplas, filtrando por UUID, ativo e publicado, maybeSingle(). Chamado uma vez ao abrir produto.html. O filtro limita a um produto, mas inclui todos os seus campos e relações listadas.
+
+3.3 Consultas administrativas de leitura
+
+Todas as páginas administrativas protegidas chamam requireProfile(), portanto fazem a validação auth.getUser() e uma leitura pontual de profiles antes dos dados específicos da página.
+
+- Dashboard (admin/dashboard.html, admin/index.html, admin/relatorios.html): getAdminProducts() uma vez; traz todos os produtos e suas relações, sem paginação. A dashboard renderiza a lista completa.
+- Produtos (admin/produtos.html): getAdminProducts() mais getProductOptions(). A segunda função executa, em paralelo, categories.select('id,name') e brands.select('id,name'), filtradas por ativas. O produto inclui imagens e especificações completas mesmo que a listagem mostre apenas miniatura principal e campos tabulares.
+- Estoque (admin/estoque.html): getAdminProducts() uma vez, incluindo relações de imagem e especificações que a tabela de estoque não usa.
+- Formulário de venda (admin/venda-form.html): lê clientes, produtos e métodos de pagamento. A leitura de produtos usa getAdminProducts() com imagens e especificações completas, embora o seletor de venda precise principalmente de identidade, nome/SKU, preço e estoque.
+- Leads (admin/leads.html e admin/lead-detalhes.html): getLeads() lê todos os leads com '*' e relações de produto (name, sku) e perfil atribuído (full_name), ordenados por data, sem filtro/paginação aparente.
+- Clientes/Vendedores (admin/clientes.html e admin/vendedores.html): getCustomers() lê todos os clientes com '*', ordenados por data, sem limite/paginação.
+- Vendas (admin/vendas.html): getSales() lê todas as vendas com '*' mais nome/telefone do cliente, nome do vendedor e nome do meio de pagamento, ordenadas por data, sem limite/paginação.
+- Configurações (admin/configuracoes.html): getSettings() lê todas as linhas key,value.
+- Pagamentos (admin/pagamentos.html): payment_methods.select('*').order('name'), incluindo métodos inativos na tabela de gestão.
+- Categorias e marcas (admin/categorias.html, admin/marcas.html): select('*').order('name') na tabela correspondente.
+- Login (admin/login.html): não consulta dados automaticamente antes de envio do formulário; no envio usa signIn() e a leitura do perfil.
+
+3.4 Escritas, RPC e Edge Function
+
+Operações usuais são iniciadas por ações do usuário; não há rotina que as repita automaticamente em loop:
+
+- saveProduct(): upsert em products com retorno .select().single(), seguido por upsert em inventory. Duas operações quando salva produto.
+- archiveProduct(): update de products para desativar/despublicar.
+- saveProductSpecifications(): apaga as especificações do produto e, se houver, insere as novas. Duas operações de banco por salvamento com especificações.
+- saveProductImages(): pode consultar product_images atual; remover arquivos do Storage quando storage_path existe; apagar registros removidos; ajustar imagem primária; inserir URLs; para cada arquivo local, upload e insert; depois consulta ids/principal, atualiza primária e consulta novamente todas as imagens. É o fluxo de escrita mais composto. O número exato varia com arquivos, URLs e imagens mantidas/removidas. Uma edição que só use URLs ainda executa várias operações de banco, mas não transfere os bytes das imagens externas por Supabase.
+- uploadProductImages(): função adicional que faz upload e insere metadados em product_images. A busca de referências no código não encontrou chamador; aparenta estar sem uso no fluxo atual. Não contabilizar como tráfego normal sem confirmar execução externa.
+- getLeads(): leitura completa; updateLead(): update de um lead quando o painel o altera.
+- saveCustomer(): upsert e retorna a linha salva.
+- saveSettings(): upsert de uma chave/valor.
+- Cadastro de categorias/marcas e métodos de pagamento: upsert diretamente em admin.js. Após sucesso, algumas telas fazem location.reload(), o que refaz autenticação/perfil e a consulta de listagem.
+- registerSale(): chama RPC register_sale. A função grava venda, itens e inventário e retorna um UUID; resposta curta. Pode ser chamada ao submeter uma venda.
+- adjustInventory(): chama RPC adjust_inventory. Resposta curta, chamada ao confirmar ajuste de estoque.
+- createLead(): chama a Edge Function create-lead ao submeter formulário de interesse no produto ou de contato. A função executa insert em leads e retorna id/code. Cada chamada representa um envio explícito do formulário, não uma chamada de carregamento de página.
+- Operações auth e gravações recebem respostas pequenas em comparação com listas de catálogo, mas não é possível calcular tamanho exato sem medições.
+
+4. IMAGENS E ARQUIVOS
+
+- URLs externas são guardadas em product_images.public_url. A API pode devolver essas strings como metadados; o conteúdo da imagem é requisitado pelo navegador ao host indicado na URL. Por si só, URL externa cadastrada não causa Egress de imagem do Supabase.
+- As consultas de catálogo e detalhe pedem product_images(*), então trazem também metadados completos das imagens, inclusive URLs e campos adicionais retornados pela tabela. Isso é Egress de resposta da API, embora não sejam os bytes binários da imagem.
+- O projeto cria/configura um bucket público product-images na migration 003_storage_and_settings.sql. Há chamadas de upload e remoção em store.js. Upload é tráfego de entrada para o Storage; depois, visitantes que carreguem uma imagem cujo public_url seja do bucket baixam os bytes do Supabase Storage, gerando potencial Storage Egress. getPublicUrl() apenas monta a URL pública; sozinho não baixa o arquivo.
+- Não foram localizadas chamadas storage.download(), criação de URL assinada, transformação de imagem ou processamento de imagem pelo Supabase.
+- Não foi possível consultar o conteúdo atual do banco nem validar os destinos de cada public_url. Assim, não se pode confirmar se existem imagens antigas hospedadas no bucket. A informação de que as imagens atuais são externas é contexto fornecido pelo solicitante, não uma verificação dos registros do banco.
+- Imagens externas também podem ser baixadas repetidamente dos seus próprios servidores e podem pesar na transferência total do site, mas esse consumo pertence ao host externo/CDN e não deve ser atribuído ao Egress do Supabase.
+
+5. CONSULTAS DUPLICADAS OU EXCESSIVAS
+
+Comprovadas no código:
+
+- A consulta completa getProducts() é usada tanto na home quanto em Modelos, e não recebe limite/paginação. São consultas distintas por página; recarregar ou voltar por navegação pode executá-las de novo.
+- A home usa somente até três produtos após receber a lista inteira.
+- A tela Modelos desenha produtos em lotes, mas o backend retorna todos os registros em uma única solicitação.
+- getAdminProducts() retorna campos e relações extensas e é compartilhada por dashboard, listagem de produtos, estoque e formulário de venda. Em estoque e venda existem dados relacionados não necessários para a apresentação principal.
+- getSettings() executa no topo de app.js em cada página pública, inclusive home e catálogo, para obter WhatsApp. Em páginas administrativas, a tela de configurações lê settings novamente para preencher o formulário, mas por uma navegação/carga separada.
+- Produtos, leads, clientes e vendas usam listagens sem paginação. O impacto cresce conforme crescem os dados.
+- saveProductImages() relê a lista após alterações para escolher principal e para devolver o estado final. É uma operação deliberada de edição e não uma duplicação em carregamento normal; ainda assim pode ser reduzida/agrupada em uma transação ou RPC se a edição frequente justificar.
+
+Não comprovadas / não encontradas:
+
+- Não foi encontrado fetch de Supabase dentro de loop de leitura nem timer/polling, chamada Realtime ou assinatura que renove dados.
+- As opções de categoria e marca são carregadas paralelamente, o que evita espera sequencial, mas são duas requisições.
+- Não há cache de dados compartilhado entre páginas visível no código. Navegações completas não reutilizam automaticamente os objetos JavaScript da página anterior; cache HTTP pode variar por endpoint/política e não foi medido.
+- Não se pode afirmar que todos os retornos serão grandes: tamanho e frequência reais dependem do número de linhas, tamanho de campos textuais, relação de imagens/especificações e uso efetivo das páginas.
+
+6. PROBLEMAS DE ARQUITETURA ENCONTRADOS
+
+- Fronteira entre lista e detalhe pouco eficiente: a listagem usa uma projeção de detalhe (campos '*', todas as imagens e especificações) para construir cards que precisam de poucos campos.
+- Paginação é feita apenas na camada visual da página Modelos. Não limita resposta nem Egress da consulta PostgREST.
+- Listagens administrativas não têm paginação/filtro de data no cliente identificado nesta auditoria. Leads, clientes e vendas tendem a acumular registros.
+- getAdminProducts() centraliza uma consulta ampla usada por telas com necessidades diferentes; isso incentiva overfetch em estoque e venda.
+- Não há cache explícito entre páginas para configurações nem catálogo; repetição em navegação é provável.
+- Código de edição de imagens pode realizar várias chamadas separadas. Isso afeta principalmente tráfego administrativo e Storage quando são usados arquivos locais; provável impacto baixo frente a leituras públicas contínuas, salvo uso intenso.
+- app.js contém funções administrativas antigas, mas os arquivos HTML atuais do painel carregam assets/js/admin.js. As funções antigas de app.js não foram contadas como tráfego das telas atuais, salvo se outro ponto de entrada passar a carregá-las.
+
+7. OPORTUNIDADES DE OTIMIZAÇÃO
+
+- Criar uma consulta específica e enxuta de cards públicos (id, nome, slug/modelo, preço, categoria necessária, imagem principal e autonomia) e reservar especificações/todas imagens para getProductById().
+- Implementar paginação real no Supabase com range/limit, ordenação estável e carregamento por página. Em Modelos, pedir ao backend apenas a página seguinte ao clicar “carregar mais”.
+- Para a home, solicitar somente os poucos produtos em destaque no servidor, com ordenação/critério estável e limit explícito.
+- Separar consultas administrativas conforme uso: lista curta para venda, colunas necessárias para estoque, e detalhes completos somente ao editar produto.
+- Paginar leads, clientes e vendas; oferecer filtro por intervalo e status e carregar detalhes sob demanda.
+- Substituir '*' por colunas explícitas em listagens administrativas e de metadados de imagens, conforme campos realmente usados.
+- Buscar apenas a configuração pública necessária (WhatsApp/store), ou disponibilizá-la junto de configuração pública estática quando aceitável. Adicionar cache de curta duração/in-memory ou armazenamento HTTP apropriado para os dados que não mudam com frequência.
+- Evitar recarregar a página inteira após gravações administrativas quando seja possível atualizar a linha/estado local; isso reduz repetição de validação de perfil e de consultas de listagem.
+- Para saveProductImages, agrupar as alterações de metadados em chamada transacional (RPC/Edge Function) se a complexidade e o volume justificarem. Manter upload de arquivo separado do cadastro de URLs e limitar retorno ao estado necessário.
+- Medir uso com logs/observabilidade do Supabase, analisando bytes e frequência por endpoint, intervalo e objetos de Storage; correlacionar com visitas ao site. Verificar destinos dos public_url no banco sem expor dados pessoais.
+
+8. CLASSIFICAÇÃO DE GRAVIDADE
+
+CRÍTICO — Nenhum problema pode ser confirmado como crítico apenas pelo código estático: falta tamanho real das respostas, volume de visitas e atribuição de bytes por endpoint.
+
+ALTO — getProducts() sem paginação e com relações completas, usada em home e catálogo. O impacto qualitativo pode ser alto conforme o número de produtos/imagens/especificações e o tráfego público; a home usa somente três cards e Modelos renderiza em blocos, mas ambas recebem toda a resposta.
+
+ALTO — listagens administrativas sem paginação (sobretudo leads e vendas, que acumulam ao longo do tempo). Impacto potencial crescente; frequência provavelmente menor e restrita a usuários administrativos.
+
+MÉDIO — getAdminProducts() com product_images(*) e product_specifications(*) em estoque/formulário de venda e outras telas de lista. Egress evitável a cada abertura dessas telas; volume depende do catálogo e número de metadados.
+
+MÉDIO — getSettings() sem filtro/cache em toda página pública. Resposta provavelmente pequena, mas frequência acompanha carregamentos e navegação.
+
+MÉDIO — falta de cache entre carregamentos e repetição de consultas ao navegar/recarregar. Potencial acumulativo; não existe medição de sessões para quantificar.
+
+BAIXO — auth.getUser() e leitura do perfil em cada entrada administrativa, escritas com retorno de uma linha e respostas de RPC/Edge Function. São operações pequenas em resposta; contribuem menos provavelmente que listas, mas frequência depende do uso.
+
+BAIXO / CONDICIONAL — imagens locais no Storage: se existirem e forem servidas, cada download do arquivo pelo visitante pode gerar Storage Egress relevante por objeto. Não confirmado para os registros atuais; se somente as imagens externas informadas estiverem em uso, os binários não são Egress do Supabase.
+
+BAIXO — metadados desnecessários de product_images em resposta. Potencialmente relevante em conjunto com catálogo amplo, já contabilizado na classificação de getProducts; isoladamente, strings/linhas têm impacto menor do que os arquivos binários.
+
+9. ESTIMATIVA QUALITATIVA E LIMITAÇÕES
+
+A estimativa é somente qualitativa. Não há dados suficientes no repositório para converter consultas em bytes nem para explicar matematicamente 0,46 GB. A quantidade de produtos, campos longos, especificações, imagens por produto, frequência de visita e cache real afetam a resposta. Também não foi possível acessar logs de uso, métricas por rota, banco ou Storage.
+
+Hipótese mais consistente com o código: consultas públicas repetidas que devolvem catálogos completos e relações de imagens/especificações. Hipótese condicional adicional: imagens de upload local eventualmente ainda apontadas por registros podem estar sendo servidas pelo bucket. As URLs externas informadas não explicam Egress de imagem do Supabase. As leituras de metadados das URLs, sim, fazem parte da resposta da API.
+
+A métrica de Log Query (0,08 GB) e Log Ingestion (0,01 GB) é diferente da transferência de dados/Egress; não deve ser somada ou tratada como origem de bytes do catálogo sem dados do painel que indiquem isso. Os console.log em app.js registram URL/id no console do navegador, não enviam esses valores ao Supabase pelo código encontrado e não explicam Egress por si mesmos.
+
+10. RECOMENDAÇÕES TÉCNICAS (ORDEM SUGERIDA)
+
+1. Medir primeiro: conferir no Supabase observabilidade/uso de API e Storage, período do consumo e endpoints/objetos com maior transferência. Comparar esses dados com acessos às páginas.
+2. Corrigir primeiro a consulta pública: consulta de cards com colunas explícitas, somente imagem principal e sem especificações completas; aplicar paginação no servidor.
+3. Reduzir a home a um conjunto limitado de destaques no banco.
+4. Paginar listas administrativas e selecionar apenas colunas necessárias.
+5. Criar métodos de consulta específicos para inventário e venda, sem imagens e especificações completas.
+6. Cachear configurações públicas e dados de catálogo com política adequada à frequência de alteração.
+7. Conferir no banco os destinos atuais de product_images.public_url e a presença de storage_path. Se todos apontarem a hosts externos, descarta-se a hipótese de bytes de imagem servidos pelo Storage para esse conjunto.
+8. Depois das otimizações, comparar Egress por períodos equivalentes, controlando visitas e conteúdo, para validar impacto. Não inferir economia antes dessa comparação.
+
+11. ARQUIVOS QUE PROVAVELMENTE PRECISARIAM DE ALTERAÇÃO PARA CORRIGIR
+
+- assets/js/services/store.js — projeções de colunas, métodos específicos, paginação, cache, listagens e fluxo de gravação de imagens.
+- assets/js/app.js — solicitar somente destaques na home; carregar páginas de catálogo progressivamente; evitar buscar configurações em páginas que não precisam delas.
+- assets/js/admin.js — paginação e filtros das tabelas; atualizar após gravações sem recarregar quando apropriado; chamadas específicas por página.
+- Opcionalmente: camada SQL/RPC e migrations em supabase/migrations/ para consultas agrupadas ou visões/RPCs, somente se a solução escolhida precisar de lógica no banco. Nenhuma migration foi executada ou alterada nesta auditoria.
+- Opcionalmente: políticas de cache/infraestrutura de hospedagem e imagem, conforme a hospedagem efetiva. Nenhuma configuração foi alterada.
+
+ARQUIVOS NÃO ALTERADOS
+
+Nenhum código, HTML, CSS, configuração, migration ou dado do banco foi alterado. Somente este relatório foi criado. Nenhum teste, consulta ao banco, migration ou deploy foi executado.

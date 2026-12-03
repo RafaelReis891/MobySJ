@@ -1,0 +1,102 @@
+RELATÓRIO DE OTIMIZAÇÃO — EGRESS DO SUPABASE
+Projeto: Ecommerce / Voltzia
+Data: 03/12/2026
+
+1. RESUMO
+
+Foi implementada a primeira etapa de otimização no catálogo público, limitada aos arquivos assets/js/services/store.js e assets/js/app.js. Nenhuma migration, alteração de banco, autenticação, painel administrativo, CSS ou deploy foi realizada.
+
+A listagem pública agora usa uma consulta específica com colunas explícitas, uma imagem relacionada por produto e somente a especificação de autonomia/alcance usada no card. A página Modelos busca blocos de 12 produtos via range/offset no Supabase; pesquisa, categoria e disponibilidade são filtros aplicados no servidor. A home busca apenas três produtos, suficientes para os três cards e a imagem de destaque. O detalhe continua usando getProductById() com galeria e especificações completas.
+
+A quantidade de bytes poupada depende do catálogo real e deve ser medida depois da publicação. Não foi feita chamada ao Supabase real nesta validação, então o funcionamento da sintaxe REST com o schema implantado deve ser confirmado no ambiente de revisão.
+
+2. ARQUIVOS MODIFICADOS
+
+- assets/js/services/store.js
+- assets/js/app.js
+- RELATORIO_OTIMIZACAO_EGRESS.txt (este relatório)
+
+Nenhum outro arquivo foi alterado intencionalmente. O painel administrativo segue usando getAdminProducts() e não foi modificado.
+
+3. CONSULTA ANTIGA E NOVA
+
+Consulta pública antiga, em getProducts():
+
+  products.select('*, categories(name), brands(name), product_images(*), product_specifications(*), inventory(*)')
+    .eq('is_active', true)
+    .eq('is_published', true)
+    .order('created_at', { ascending: false })
+
+Essa chamada devolvia o catálogo completo e todos os registros de imagem e especificações relacionados. O lote visual de 12 cards não limitava o retorno do Supabase.
+
+Nova consulta de listagem, em getCatalogProducts():
+
+  products.select(
+    'id,name,model,price,promotional_price,categories(...),product_images(public_url),autonomy_range:product_specifications(label,value),reach_range:product_specifications(label,value),inventory(quantity)',
+    { count: 'exact' }
+  )
+  // filtros públicos ativos/publicados, pesquisa, categoria e estoque quando aplicáveis
+  .order('created_at', { ascending: false })
+  .order('id', { ascending: true })
+  // um registro relacionado por relação para imagem principal e autonomia/alcance
+  .range(offset, offset + limit - 1)
+
+Os dois aliases de product_specifications são filtrados separadamente por label (autonomia e alcance), evitando trazer todas as especificações e sem usar `.or()` entre tabelas diferentes. A imagem é ordenada primeiro pela flag is_primary e depois por sort_order, com limite de um registro relacionado. Se não houver imagem, o card mantém o placeholder existente.
+
+Nova consulta da home:
+
+  getFeaturedProducts(3) -> getCatalogProducts({ offset: 0, limit: 3, includeCount: false })
+
+Não pede contagem exata para a home. Mantém a ordenação por created_at decrescente usada antes; a segunda posição continua sendo a imagem hero quando disponível.
+
+Consulta de detalhe preservada:
+
+  getProductById(id) -> products.select('*, categories(name), brands(name), product_images(*), product_specifications(*), inventory(*)')
+    .eq('id', id).eq('is_active', true).eq('is_published', true).maybeSingle()
+
+A consulta detalhada só é feita ao abrir produto.html e mantém imagens, preço promocional, descrição, parâmetros técnicos, estoque e interesse/lead.
+
+4. PAGINAÇÃO E FILTROS
+
+- O tamanho do bloco continua em 12, igual ao número usado pela interface anterior.
+- Primeira chamada: range(0, 11); próxima chamada: range(12, 23), e assim por diante. O limite final do range é inclusivo.
+- O botão “Carregar mais modelos” só busca a página seguinte e acrescenta os cards já exibidos.
+- Pesquisa por nome/modelo é feita no Supabase e aguarda 250 ms após a digitação antes de consultar; requisições de filtro antigas podem ser abortadas quando um novo filtro é aplicado.
+- Categoria e “Em estoque” também são filtrados no servidor. A contagem exata devolvida pela consulta informa quantos produtos correspondem ao filtro.
+- Ordenação atual preservada: data de criação decrescente, com UUID crescente como desempate estável entre registros com o mesmo timestamp. A tela atual não possui um seletor explícito de ordenação; nenhum controle foi removido ou alterado.
+- A lista de opções de categoria é consultada separadamente, em uma consulta pequena, limitada aos nomes que têm produto ativo/publicado. Não se busca o catálogo completo para montar esse filtro.
+- No modo demonstração, o método retorna a mesma estrutura de resultado e aplica filtros/paginação localmente; os dados demonstrativos existentes foram preservados.
+
+5. DEPENDÊNCIAS E REGRESSÕES VERIFICADAS
+
+- Cards continuam recebendo id, name, model, price, category, range, stock e image; price continua priorizando promotional_price.
+- UUID original continua sendo usado no link para detalhes.
+- Campo range continua reconhecendo labels contendo “autonomia” ou “alcance”. A consulta reduz isso a no máximo um valor relevante por alias, preservando a apresentação do card.
+- A imagem selecionada mantém a prioridade de is_primary; sem primary, sort_order seleciona a primeira imagem existente.
+- Filtros e pesquisa consultam o conjunto completo do banco, então não ficam limitados aos 12 itens já renderizados.
+- O botão de carregar mais preserva os filtros atuais e acrescenta resultados em ordem estável.
+- getProductById e o HTML de detalhes não foram alterados.
+- O painel, autenticação e funções administrativas não foram alterados.
+- Imagens externas permanecem como strings de public_url; não há transformação nem reescrita de URLs.
+- `count: 'exact'` acrescenta metadado de contagem à resposta. Não carrega todas as linhas; a contagem tem custo de consulta no banco, e sua latência/custo operacional devem ser observados se o catálogo crescer muito.
+
+6. TESTES EXECUTADOS
+
+- `node --check assets/js/services/store.js` — passou.
+- `node --check assets/js/app.js` — passou.
+- Smoke test local em modo demonstração — passou para paginação (primeira e última página), pesquisa por nome/modelo, filtro por categoria, disponibilidade, produtos em destaque.
+- Não foram encontrados package.json, configuração de runner ou arquivos de teste automatizado no projeto.
+- Não houve teste de rede contra o Supabase configurado; filtros/PostgREST, aliases de relação e paginação devem ser validados em ambiente de revisão com os dados implantados.
+- Nenhum deploy foi feito.
+
+7. LIMITAÇÕES E PRÓXIMA VERIFICAÇÃO
+
+O catálogo ainda precisa retornar uma imagem externa URL e até uma especificação curta de autonomia/alcance por produto para manter os cards iguais. Portanto a resposta não é somente a linha products. O detalhe continua deliberadamente amplo. A economia exata depende do número real de imagens/especificações, tamanho das URLs e visitas.
+
+Após revisar, validar a página Modelos com: mais de 12 itens, filtro por categoria, pesquisa por nome e modelo, estoque disponível, combinação dos filtros, ausência de imagem principal e produto com label “autonomia”/“alcance”. Comparar a contagem de Egress/API antes e depois em períodos de tráfego semelhante.
+
+A sintaxe de paginação por range, filtros em campos relacionados e limites em relações embutidas segue a documentação oficial do Supabase JavaScript:
+https://supabase.com/docs/reference/javascript/range
+https://supabase.com/docs/reference/javascript/using-modifiers-limit
+https://supabase.com/docs/guides/database/joins-and-nesting
+https://supabase.com/docs/reference/javascript/using-filters-or

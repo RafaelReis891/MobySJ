@@ -1,0 +1,122 @@
+RELATÓRIO DE CORREÇÃO — EGRESS DO SUPABASE
+Projeto: Ecommerce / Voltzia
+Data: 03/12/2026
+
+RESUMO
+
+Corrigidos os dois problemas funcionais identificados na validação:
+1. A disponibilidade pública é calculada por uma função SQL segura que retorna somente product_id e is_available. Nenhuma política RLS foi removida ou ampliada e a tabela inventory não é mais consultada pelo catálogo/detalhe público.
+2. O resumo de autonomia/alcance volta a respeitar sort_order entre os dois valores, mantendo consultas estreitas e os aliases separados.
+
+A migration foi criada, mas não aplicada ao banco. Não houve deploy. O cliente remoto não estava acessível neste ambiente, portanto os testes reais de RLS/RPC e UI com dados do Supabase não puderam ser executados.
+
+ARQUIVOS ALTERADOS
+
+- assets/js/services/store.js
+- assets/js/app.js
+- supabase/migrations/008_public_product_availability.sql (migration incremental nova)
+- RELATORIO_CORRECAO_EGRESS.txt (este arquivo)
+
+Nenhuma migration antiga foi modificada. Nenhuma gravação de dados de produto foi feita. Nenhum CSS, HTML, código do painel ou autenticação foi alterado.
+
+CORREÇÃO 1 — DISPONIBILIDADE PÚBLICA SEM EXPOR ESTOQUE
+
+Migration nova: supabase/migrations/008_public_product_availability.sql
+
+Cria public.get_public_product_availability(p_product_id uuid default null), uma função SQL STABLE SECURITY DEFINER, propriedade de postgres, com search_path vazio e nomes de tabelas qualificados. A função:
+- considera apenas produtos is_active=true e is_published=true;
+- calcula coalesce(inventory.quantity > 0, false);
+- retorna somente (product_id uuid, is_available boolean);
+- opcionalmente restringe a resposta a um product_id;
+- revoga EXECUTE de PUBLIC/anon/authenticated e concede EXECUTE explicitamente a anon e authenticated;
+- não concede SELECT em inventory e não retorna quantity ou movimentos.
+
+A função usa privilégios do proprietário postgres para ler inventory apesar de RLS, mas seu SQL é fixo, limitado a produtos publicados/ativos e expõe apenas um indicador booleano. As políticas RLS existentes de inventory permanecem intactas. Usuários administrativos continuam usando as consultas autenticadas existentes para ler o estoque completo.
+
+Alterações no frontend:
+- store.js adiciona leitura do RPC e cache em memória por 15 segundos para o mapa público de disponibilidade.
+- A lista normal não seleciona mais inventory.
+- Ao ativar “Em estoque”, o frontend obtém os IDs cujo indicador é true via RPC e acrescenta `.in('id', availableIds)` à consulta paginada de products. Pesquisa, categoria, contagem exata, ordenação e range permanecem na consulta de produtos.
+- Se o RPC não encontrar produtos disponíveis, a função retorna página/contagem vazias sem enviar uma consulta com lista de IDs vazia.
+- O detalhe lê os dados completos do produto sem inventory(*) e consulta o RPC para um único UUID. O resultado público é `is_available` booleano.
+- app.js exibe esse booleano no detalhe. O modo de demonstração mantém compatibilidade com `stock` dos produtos demonstrativos.
+- Admin continua recebendo quantidades por getAdminProducts() e pelas consultas administrativas atuais; RLS não foi alterada.
+
+A migration 008 precisa ser aplicada antes de publicar/usar o novo frontend contra Supabase. Ela não foi aplicada nesta tarefa.
+
+CORREÇÃO 2 — ORDEM DAS ESPECIFICAÇÕES
+
+- Os aliases autonomy_range e reach_range continuam separados e limitados a uma linha por relação.
+- Ambos selecionam label, value e sort_order; cada alias filtra apenas o label correspondente e ordena pelo sort_order da relação.
+- mapCatalogProduct combina os candidatos não vazios e escolhe o de menor sort_order, reproduzindo a regra anterior.
+- Um valor nulo/vazio é ignorado; se só houver uma especificação, ela é usada; sem nenhuma especificação, o card recebe “—”.
+- Nenhuma lista completa de product_specifications é carregada pela consulta de cards.
+
+TESTES OBRIGATÓRIOS E RESULTADOS
+
+Legenda: “Aprovado” significa que o teste indicado foi efetivamente executado no escopo descrito. “Não verificável” significa que não foi executado contra a aplicação/banco remoto; evidência estática não é apresentada como teste de runtime.
+
+1. Visitante anônimo consegue visualizar produtos normalmente.
+Resultado: NÃO VERIFICÁVEL no Supabase remoto. A inspeção confirma que a consulta pública de products e a política “published products are public” não foram removidas; a migration dá EXECUTE para anon ao RPC. Não foi possível executar a página anônima contra o banco.
+
+2. “Em estoque” retorna somente produtos disponíveis.
+Resultado: NÃO VERIFICÁVEL no Supabase remoto. A lógica implementada filtra IDs com is_available=true e aplica esses IDs na consulta paginada. O RPC não foi instalado/testado no banco.
+
+3. Filtro de categoria continua funcionando.
+Resultado: APROVADO no smoke test local em modo demonstração; NÃO VERIFICÁVEL via PostgREST remoto.
+
+4. Pesquisa continua funcionando.
+Resultado: APROVADO no smoke test local em modo demonstração; NÃO VERIFICÁVEL via PostgREST remoto.
+
+5. Pesquisa + categoria + estoque funcionam simultaneamente.
+Resultado: APROVADO no smoke test local em modo demonstração, que verificou a interseção dos três critérios para os dados de demonstração. NÃO VERIFICÁVEL na consulta remota: o RPC e a combinação `.in()` com os filtros PostgREST não foram executados contra Supabase.
+
+6. Visitante não consegue consultar quantidades reais.
+Resultado: APROVADO por inspeção estática do código/migration, não por chamada anônima remota. A função retorna apenas UUID e booleano; não há SELECT público em inventory na migration nova; as policies antigas não foram modificadas; as consultas públicas não selecionam inventory. A comprovação de privilégios efetivos do banco implantado requer aplicar e testar a migration.
+
+7. Administrador continua visualizando dados completos de estoque.
+Resultado: APROVADO por inspeção estática; NÃO VERIFICÁVEL por login administrativo/runtime. getAdminProducts() e as telas administrativas não foram alteradas; as policies anteriores continuam no repositório. Não foram usadas credenciais administrativas.
+
+8. Autonomia e alcance respeitam sort_order.
+Resultado: APROVADO por teste local do mapper extraído do código atual. Caso com alcance antes de autonomia selecionou alcance; caso inverso selecionou autonomia.
+
+9. Apenas uma especificação, nulos e ausência.
+Resultado: APROVADO por teste local do mapper extraído do código atual. Foram verificados somente autonomia, somente alcance, value nulo e ausência de ambos.
+
+10. Home carrega no máximo três produtos.
+Resultado: APROVADO em modo demonstração e por inspeção do caminho atual: getFeaturedProducts(3) chama a consulta com limit=3, sem count exact. Não foi capturada uma resposta de rede real.
+
+11. Paginação continua funcionando.
+Resultado: APROVADO no smoke test local em modo demonstração: página 0 com dois itens e hasMore=true, página seguinte com um item e hasMore=false. A faixa REST real não foi exercitada.
+
+12. Consultas enxutas, sem relações desnecessárias.
+Resultado: APROVADO por inspeção estática. A consulta dos cards seleciona imagem URL e no máximo dois candidatos de especificação (um por alias), sem inventory e sem product_specifications(*). A consulta de detalhe permanece ampla para galeria e especificações, mas remove inventory(*) e obtém somente o booleano pelo RPC. A consulta administrativa completa permanece intacta.
+
+TESTES TÉCNICOS EXECUTADOS
+
+- `node --check assets/js/services/store.js` — passou.
+- `node --check assets/js/app.js` — passou.
+- Smoke test Node no modo demonstração — passou: paginação, pesquisa, categoria, combinação dos filtros, limite de três destaques e compatibilidade de detalhe demonstrativo.
+- Testes do mapper extraído do código — passaram: ordenação entre autonomia/alcance, cada label isolado, valor nulo e ausência de especificações.
+- Checagens estáticas — passaram: retorno do RPC contém somente UUID/booleano, função é SECURITY DEFINER com proprietário postgres e search_path vazio, migration não concede SELECT em inventory, policies administrativas existentes permanecem, chamada pública usa RPC e não seleciona inventory.
+- psql e Supabase CLI não estão instalados; não foi possível validar/rodar a migration localmente.
+- Tentativa prévia de leitura remota do ambiente falhou por bloqueio/indisponibilidade de rede. A migration 008 não foi aplicada; portanto testes reais do RPC não eram possíveis sem alterar o banco.
+
+IMPACTO ESPERADO NO EGRESS
+
+- O catálogo comum deixa de retornar a relação inventory(quantity), reduzindo campos e evitando consulta de quantidade privada.
+- A tela de detalhe deixa de retornar inventory(*) e recebe um booleano para um único produto.
+- O filtro “Em estoque” passa a fazer uma chamada RPC compacta com um booleano por produto público, seguida de uma consulta paginada com IDs disponíveis. Esse filtro específico gera uma resposta auxiliar adicional, armazenada em memória por até 15 segundos. O custo aumenta um pouco quando o filtro é acionado, mas evita baixar relações de estoque e mantém a listagem principal paginada.
+- A função de disponibilidade pode transferir uma linha curta por produto publicado quando chamada; o tamanho real depende do catálogo e precisa ser medido após a migration/deploy. Não há estimativa em MB/GB sem telemetria.
+
+PRÓXIMA ETAPA DE VALIDAÇÃO
+
+Depois de aplicar a migration 008 em ambiente autorizado, validar com cliente anon: (a) RPC sem parâmetro retorna apenas product_id/is_available de produtos ativos/publicados; (b) RPC com UUID retorna no máximo uma linha; (c) GET direto de inventory continua negado/vazio para anon; (d) filtro in-stock combinado com categoria/pesquisa apresenta somente produtos disponíveis e contagem correta; (e) administrador autenticado ainda lê quantidades; (f) detalhe apresenta o booleano atualizado. Nenhum desses testes remotos foi declarado aprovado neste relatório.
+
+ARQUIVOS
+
+Código alterado: assets/js/services/store.js, assets/js/app.js.
+Migration criada: supabase/migrations/008_public_product_availability.sql.
+Relatório criado: RELATORIO_CORRECAO_EGRESS.txt.
+Migrations antigas, dados, configurações, autenticação, painel e CSS: não alterados.
+Deploy: não realizado.

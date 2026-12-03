@@ -1,0 +1,158 @@
+RELATÓRIO DE VALIDAÇÃO — OTIMIZAÇÃO DE EGRESS
+Projeto: Ecommerce / Voltzia
+Data: 03/12/2026
+Escopo: auditoria somente leitura da implementação em assets/js/services/store.js e assets/js/app.js, contra as migrations presentes no repositório. Nenhum código, configuração ou dado foi alterado.
+
+RESULTADO EXECUTIVO
+
+A estrutura da consulta enxuta e da paginação é consistente com o schema descrito nas migrations. A consulta usa colunas existentes, relações por foreign key, limite dentro de product_images, dois aliases separados para buscar apenas autonomia/alcance e range com ordenação estável.
+
+Há uma falha funcional comprovável pela configuração RLS versionada: o painel público não pode ler inventory, mas a nova opção “Em estoque” usa inventory!inner e inventory.quantity > 0. Para chamadas anônimas, o filtro tende a retornar zero produtos. O detalhe também seleciona inventory, mas a política impede que o visitante leia a quantidade; a indicação de disponibilidade no detalhe pode aparecer como indisponível. Nenhuma correção foi feita, conforme solicitado.
+
+A tentativa de leitura HTTP ao endpoint Supabase configurado falhou por restrição/indisponibilidade de rede do ambiente de execução. Portanto não foi possível confirmar a resposta das relações/contagem no banco remoto. Nenhuma credencial ou resposta com dados de produto foi impressa.
+
+ITENS VERIFICADOS
+
+1. Aliases autonomy_range e reach_range versus schema real
+Resultado: NÃO VERIFICÁVEL no banco implantado; COMPATÍVEL estaticamente com as migrations.
+
+Evidências:
+- assets/js/services/store.js:74-75 declara `autonomy_range:product_specifications(...)` e `reach_range:product_specifications(...)`.
+- supabase/migrations/001_initial_schema.sql define `product_specifications.product_id` como foreign key para `products.id`; há uma relação direta apropriada para os dois embeds.
+- A sintaxe de alias e embed duplicado é suportada pelo modelo de resource embedding do PostgREST; a confirmação contra o schema cache real depende de consulta HTTP, que não foi possível.
+
+Problema/limite: não consegui consultar o schema cache do projeto implantado, que poderia estar desatualizado ou divergir das migrations locais.
+
+2. Filtros de label nas relações
+Resultado: REPROVADO quanto à preservação exata do valor exibido em todos os casos; filtros individuais estão corretos estaticamente.
+
+Evidências:
+- store.js:95-100 aplica `ilike` de `%autonomia%` somente no alias autonomy_range e `%alcance%` somente em reach_range. Ambos são filtros sem distinção de maiúsculas/minúsculas e cada relação tem ordenação/limite próprios.
+- store.js:35-36 sempre prefere `autonomy_range[0]` a `reach_range[0]`.
+- Antes da otimização, mapPublicProduct ordenava todas as especificações por sort_order e exibia o primeiro label que correspondesse a autonomia OU alcance.
+
+Problema encontrado: se um produto tiver os dois tipos de label e o item “alcance” tiver sort_order anterior ao de “autonomia”, a listagem passa a exibir autonomia mesmo que antes exibisse alcance. Não afeta produtos com apenas um dos dois labels.
+
+Correção recomendada: combinar os dois candidatos respeitando sort_order original, ou definir/documentar que autonomia sempre tem prioridade. Não implementado nesta etapa.
+
+3. Limite de uma imagem por produto
+Resultado: APROVADO estaticamente; NÃO VERIFICÁVEL no endpoint remoto.
+
+Evidências:
+- store.js:73 seleciona somente `product_images(public_url)`.
+- store.js:92-94 ordena a relação product_images e executa `.limit(1, { referencedTable: 'product_images' })`. O limite é explicitamente aplicado à relação embutida, não ao conjunto principal.
+- A documentação do Supabase JavaScript descreve limit em tabela referenciada com `referencedTable`; o campo de ordenação relacionado também é compatível com embed.
+
+A resposta só pode ser confirmada em execução se a consulta aceitar o schema cache real.
+
+4. Seleção de imagem principal e fallback
+Resultado: APROVADO estaticamente; NÃO VERIFICÁVEL com as linhas reais do banco.
+
+Evidências:
+- store.js:92-94 ordena `is_primary` decrescente e depois `sort_order` crescente dentro de product_images, limitando a uma linha.
+- store.js:42 usa o primeiro public_url retornado e usa o placeholder se não houver imagem. Com uma imagem primária, ela fica primeiro; se não houver nenhuma primária, a ordenação por sort_order escolhe a primeira imagem existente.
+- Os campos usados na ordenação existem na tabela product_images da migration 001.
+
+5. Paginação range(0,11), range(12,23) e estabilidade
+Resultado: APROVADO para catálogo sem alterações concorrentes; NÃO VERIFICÁVEL contra registros reais.
+
+Evidências:
+- store.js:56-58 aceita offset e limit.
+- store.js:102 chama `.range(pageOffset, pageOffset + pageLimit - 1)`. Com limit 12, os intervalos são 0–11, 12–23, etc., com fim inclusivo.
+- app.js:39 define pageSize=12; app.js:73 usa o offset atual; app.js:79 aumenta offset pelo número recebido.
+- store.js:90-91 ordena por created_at desc e id asc, fornecendo desempate estável para timestamps iguais.
+
+Limitação: offset pagination não garante uma fotografia imutável entre requisições. Se produtos forem publicados, arquivados ou reordenados entre o clique e a próxima página, um registro pode mudar de posição. Isso é inerente a range/offset; não foi observado sem acesso ao banco.
+
+6. count: 'exact' com filtros
+Resultado: NÃO VERIFICÁVEL no endpoint; implementação estática parece coerente.
+
+Evidências:
+- store.js:79 usa `.select(selection, { count: 'exact' })` nas páginas do catálogo.
+- Filtros são aplicados antes do range: ativo/publicado, categoria, estoque e pesquisa (store.js:79-88). O `count` retornado é usado para calcular `hasMore` em store.js:104-106 e para a contagem exibida em app.js:58.
+- A home usa `includeCount:false` (store.js:124-126), portanto não pede count exact.
+
+Limite: não foi possível comparar o cabeçalho Content-Range com uma contagem independente do banco. O resultado depende de a consulta REST e os filtros de relação serem aceitos pelo servidor.
+
+7. Pesquisa, categoria e estoque em conjunto
+Resultado: REPROVADO para o filtro público de estoque por causa de RLS; pesquisa e categoria estão corretamente combinadas estaticamente.
+
+Evidências:
+- Pesquisa nome/modelo usa um único `.or(...)` na tabela products (store.js:86-88).
+- Categoria acrescenta `categories!inner(name)` e `.eq('categories.name', ...)` (store.js:66,82-83).
+- Disponibilidade acrescenta `inventory!inner(quantity)` e `.gt('inventory.quantity', 0)` (store.js:67,84).
+- Migration 001 habilita RLS em inventory e define `staff read inventory` com `public.current_role() is not null`.
+- Migration 002 também restringe gerenciamento/leitura de inventory a usuários autenticados com perfil.
+- Nenhuma migration posterior localizada cria política pública de leitura para inventory.
+
+Consequência: a chamada anônima não consegue ver linhas de inventory. O filtro inventory!inner tende a remover todos os produtos, mesmo com saldo positivo. Pesquisa e categoria continuam podendo ser combinadas entre si, mas a tripla combinação com estoque não funciona para visitante público conforme as migrations locais.
+
+Correção recomendada: definir uma forma segura de expor somente a informação pública necessária de disponibilidade (por exemplo, view/RPC ou política cuidadosamente limitada), considerando segurança e dados de inventário. Não alterar RLS sem uma decisão de segurança; nada foi implementado.
+
+8. Quantidade de produtos da home
+Resultado: APROVADO estaticamente; NÃO VERIFICÁVEL no endpoint remoto.
+
+Evidências:
+- app.js:37 chama `getFeaturedProducts(3)`.
+- store.js:124-126 traduz isso em `getCatalogProducts({ offset: 0, limit: 3, includeCount: false })`.
+- A consulta aplica range 0–2. Assim, a resposta da consulta de produtos da home é limitada a no máximo três linhas, sem requisição de contagem exata.
+- O hero usa o segundo item se existir; os cards usam os mesmos até três itens.
+
+9. Consulta de detalhes
+Resultado: APROVADO estaticamente quanto à seleção; REPROVADO quanto à quantidade de estoque visível sob as políticas RLS atuais.
+
+Evidências:
+- store.js:129-138 mantém `getProductById(id)` separada e filtrada por UUID, ativo e publicado.
+- A seleção inclui `*`, categoria, marca, todas product_images, todas product_specifications e inventory, suficientes para galeria, descrição, preço, características técnicas e dados de interesse.
+- Entretanto, a política de inventory restringe a relação a usuários autenticados. Para visitante anônimo, `inventory(*)` pode vir vazio/nulo; mapPublicProduct converte isso em stock=0. A mensagem de disponibilidade pode aparecer como indisponível. É uma limitação RLS preexistente, não uma mudança nesta otimização.
+
+10. Compatibilidade com schema/migrations
+Resultado: REPROVADO parcialmente por incompatibilidade funcional RLS; colunas e foreign keys da consulta são compatíveis estaticamente.
+
+Evidências:
+- Migration 001 define as colunas consultadas: products.id/name/model/price/promotional_price/created_at; categories.name; product_images.public_url/is_primary/sort_order; product_specifications.label/value/sort_order; inventory.quantity.
+- A mesma migration define as foreign keys diretas para categories, product_images, product_specifications e inventory usadas nos embeds.
+- Migration 002 habilita RLS para categories, product_images e product_specifications. A migration 001 já cria políticas de leitura pública para imagens/especificações e leitura de categorias ativas; elas permanecem permissivas para SELECT.
+- Migration 007 torna product_images.storage_path nullable para URLs externas, mas essa coluna não é selecionada na nova consulta. Não é pré-requisito de leitura do catálogo; é pré-requisito para o fluxo de gravação de URLs externas que insere storage_path=null.
+- O problema funcional detectado é a falta de SELECT público em inventory, descrito no item 7.
+
+TESTES EXECUTADOS
+
+1. Testes de sintaxe JavaScript:
+- `node --check assets/js/services/store.js` — aprovado.
+- `node --check assets/js/app.js` — aprovado.
+
+2. Smoke test local read-only no modo demonstração:
+- paginação dos blocos 0–1 e 2 — aprovado;
+- pesquisa — aprovado;
+- categoria — aprovado;
+- combinação de pesquisa + categoria + disponibilidade — aprovado para os dados locais de demonstração.
+
+Esse smoke test não valida consultas PostgREST, RLS, aliases ou contagem no banco real.
+
+3. Tentativa de teste remoto somente leitura:
+- Foi iniciada leitura GET ao endpoint configurado, sem imprimir chave ou conteúdo de registros.
+- Resultado: falhou por indisponibilidade/restrição de rede do ambiente de execução (`network_blocked_or_request_failed`). Nenhuma escrita ou migration foi executada.
+
+CORREÇÕES RECOMENDADAS — NÃO IMPLEMENTADAS
+
+1. Decidir como expor ao público somente disponibilidade/estoque necessário e ajustar a arquitetura/política de leitura com revisão de segurança.
+2. Para preservar exatamente a lógica anterior, escolher entre autonomy_range e reach_range pela menor sort_order, em vez de dar prioridade fixa à autonomia.
+3. Executar, em ambiente autorizado, as consultas GET com filtros/limites e conferir: Content-Range, arrays de aliases, tamanho de product_images e ordenação primária.
+4. Confirmar no Supabase que migrations 001–007 pertinentes estão aplicadas e que o schema cache do PostgREST foi atualizado.
+5. Se for importante consistência forte durante catálogo com alterações concorrentes, avaliar paginação por cursor em vez de offset; isso requer desenho adicional e não foi implementado.
+
+FONTES TÉCNICAS
+
+- Schema e políticas locais: supabase/migrations/001_initial_schema.sql, 002_admin_auth.sql, 003_storage_and_settings.sql, 005_product_media_policies.sql, 007_external_product_image_urls.sql.
+- Código auditado: assets/js/services/store.js e assets/js/app.js.
+- Supabase JavaScript — limit em relação referenciada: https://supabase.com/docs/reference/javascript/using-modifiers-limit
+- Supabase — joins e filtros de relações embutidas: https://supabase.com/docs/guides/database/joins-and-nesting
+- Supabase JavaScript — filtros OR (sintaxe PostgREST e limites entre tabelas): https://supabase.com/docs/reference/javascript/using-filters-or
+
+ARQUIVOS
+
+Criado: RELATORIO_VALIDACAO_EGRESS.txt
+Código alterado: nenhum.
+Banco/configuração alterados: nenhum.
+Migrations/deploy: nenhum.
