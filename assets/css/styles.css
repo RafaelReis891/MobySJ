@@ -108,6 +108,8 @@ nav{font-size:16px}
 
 @media(max-width:760px){.product-color-row{grid-template-columns:minmax(0,1fr) 70px;align-items:end}.product-color-row label:nth-child(3),.product-color-row label:nth-child(4){grid-column:1/-1}.product-color-row .product-color-enabled{grid-column:1}.product-color-actions{grid-column:2;justify-content:flex-end}}
 
+@media(max-width:800px){.site-header{position:relative;z-index:10}.site-header nav.menu-open{position:absolute;top:100%;left:0;right:0;z-index:12;display:flex;flex-direction:column;gap:0;padding:8px 5vw 16px;background:var(--paper);border-top:1px solid var(--line);box-shadow:0 12px 18px rgba(20,32,29,.12)}.site-header nav.menu-open a{padding:13px 0;border-bottom:1px solid var(--line)}.site-header nav.menu-open a:last-child{border-bottom:0}.admin-app.sidebar-open{position:relative}.admin-app.sidebar-open::before{content:"";position:fixed;inset:0;z-index:19;background:rgba(20,32,29,.5)}.admin-app .sidebar{display:flex;position:fixed;inset:0 auto 0 0;z-index:20;width:min(285px,85vw);height:100dvh;overflow-y:auto;transform:translateX(-105%);transition:transform .22s ease;box-shadow:12px 0 30px rgba(0,0,0,.18)}.admin-app.sidebar-open .sidebar{transform:translateX(0)}.admin-app.sidebar-open .admin-header{position:relative;z-index:20}.admin-app.sidebar-open .admin-header .menu{position:fixed;left:min(245px,calc(85vw - 40px));top:16px;z-index:22;color:white;background:var(--ink);border-radius:50%;width:36px;height:36px}}
+
 
 /* Ajuste visual do campo de estoque mínimo na tabela de estoque */
 .inventory-minimum-edit {
