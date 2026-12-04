@@ -7,6 +7,16 @@ async function getSupabase() {
   return module.supabase;
 }
 
+function validProductPrice(value) {
+  if (value == null || value === '') return null;
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+function getProductDisplayPrice(product) {
+  return validProductPrice(product.promotional_price) ?? validProductPrice(product.price);
+}
+
 let publicAvailabilityCache;
 let publicAvailabilityCachedAt = 0;
 let publicAvailabilityRequest;
@@ -47,7 +57,7 @@ function mapPublicProduct(p, isAvailable = false) {
     ...p,
     category: p.categories?.name || 'Modelo',
     brand: p.brands?.name || brand.name,
-    price: p.promotional_price || p.price,
+    price: getProductDisplayPrice(p),
     range: findSpecification(/autonomia|alcance/i),
     speed: findSpecification(/velocidade máxima|velocidade maxima|max speed/i),
     is_available: Boolean(isAvailable),
@@ -65,7 +75,7 @@ function mapCatalogProduct(product) {
   return {
     ...product,
     category: product.categories?.name || 'Modelo',
-    price: product.promotional_price || product.price,
+    price: getProductDisplayPrice(product),
     range,
     image: product.product_images?.[0]?.public_url || 'assets/images/product-placeholder.jpg'
   };
