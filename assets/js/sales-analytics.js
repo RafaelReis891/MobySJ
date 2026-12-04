@@ -2,7 +2,7 @@ import { getSalesAdminPage } from './services/store.js?v=product-colors-2';
 import { brand } from './config/brand.js';
 
 /*
- * Voltzia | Análise comercial da página de vendas
+ * Análise comercial da página de vendas
  * Módulo independente: não altera admin.js nem substitui a tabela existente.
  */
 (() => {
