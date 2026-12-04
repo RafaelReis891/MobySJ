@@ -259,6 +259,17 @@ export async function getAdminProductById(id) {
   return {...data,product_specifications:[...(data.product_specifications||[])].sort((a,b)=>a.sort_order-b.sort_order),product_colors:mapProductColors(data.product_colors,false),category:data.categories?.name||'—',brand:data.brands?.name||'—',stock:data.inventory?.quantity||0,image:data.product_images?.find(image=>image.is_primary)?.public_url||data.product_images?.[0]?.public_url||''};
 }
 
+export async function getProductColors(productId) {
+  const supabase = await getSupabase();
+  const { data, error } = await supabase.from('product_colors').select('id,product_id,name,hex_code,image_url,additional_price,is_active,sort_order')
+    .eq('product_id', productId).eq('is_active', true).order('sort_order').order('id');
+  if (error) {
+    if (missingProductColorsSchema(error)) throw new Error('Aplique as migrations de cores de produto antes de registrar vendas com variações.');
+    throw error;
+  }
+  return data || [];
+}
+
 export async function saveProductColors(productId, colors) {
   const supabase = await getSupabase();
   const normalized = (colors || []).map((color, sort_order) => {
