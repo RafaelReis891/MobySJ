@@ -128,21 +128,66 @@ async function catalog() {
   loadMore.addEventListener('click', () => { if (!isLoading && hasMore) loadPage(false); });
 }
 
-async function product(){ const params=new URLSearchParams(location.search); const requestedId=params.get('id') || sessionStorage.getItem('voltzia:selected-product-id'); if(requestedId && !params.has('id')){params.set('id',requestedId);history.replaceState(null,'',`${location.pathname}?${params}${location.hash}`);} sessionStorage.removeItem('voltzia:selected-product-id'); let p=null; try { p=await getProductById(requestedId);
- } catch(error) { console.error('Falha ao carregar o produto selecionado.',error); document.querySelector('#app').innerHTML=`${nav}<main class="page-shell"><h1>Não foi possível carregar o produto</h1><p>Verifique sua conexão e tente novamente.</p><a class="button button-dark" href="modelos.html">Voltar aos modelos</a></main>${footer}`;return; } if(!p){document.querySelector('#app').innerHTML=`${nav}<main class="page-shell"><h1>Produto não encontrado</h1><p>Este produto pode não estar publicado ou o link está inválido.</p><a class="button button-dark" href="modelos.html">Voltar aos modelos</a></main>${footer}`;return;} const gallery=[...new Set((p.images?.length?p.images:[p.image]).filter(Boolean))]; const consult='Consulte disponibilidade e condições'; const range=p.range&&p.range!=='—'?p.range:consult; const speed=p.speed&&p.speed!=='—'?p.speed:consult; const specifications=Object.entries(p.specs||{}); document.querySelector('#app').innerHTML=`${nav}<main class="product-page"><a class="back-link" href="modelos.html">← Voltar para modelos</a><div class="product-layout"><div><div class="detail-image"><img id="product-main-image" src="${esc(p.image)}" alt="${esc(p.name)}"><span class="image-label">${esc(p.model)}</span></div>${gallery.length>1?`<div class="product-thumbnails" aria-label="Imagens do produto">${gallery.map((url,index)=>`<button type="button" class="product-thumbnail ${url===p.image?'active':''}" data-image="${esc(url)}" aria-label="Ver imagem ${index+1}"><img src="${esc(url)}" alt="${esc(p.name)} — imagem ${index+1}"></button>`).join('')}</div>`:''}</div><div class="detail-copy"><span class="eyebrow">${p.category} / ${p.brand}</span><h1>${esc(p.name)}<br><em>${esc(p.model)}</em></h1>${p.description?`<p class="lead">${esc(p.description)}</p>`:''}<div class="detail-price">${money(p.price)}${p.price!=null&&Number(p.price)>0?` <small>à vista</small>`:''}</div><div class="quick-specs"><div><strong>${esc(range)}</strong><span>autonomia</span></div><div><strong>${esc(speed)}</strong><span>velocidade máxima</span></div><div><strong>${(p.is_available ?? (p.stock > 0)) ? 'Disponível' : 'Indisponível'}</strong><span>em estoque</span></div></div><button class="button button-dark" id="interest">Tenho interesse nesta moto <span>↗</span></button><div class="specs"><h3>Parâmetros técnicos</h3>${specifications.length?specifications.map(([k,v])=>`<div><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`).join(''):`<p>${consult}</p>`}</div></div></div></main>${footer}<div class="modal hidden" id="lead-modal"><div class="modal-card"><button class="modal-close">×</button><span class="eyebrow">Vamos conversar</span><h2>Seu próximo movimento começa aqui.</h2><p>Deixe seus dados e um especialista entra em contato.</p><form id="lead-form"><input name="name" placeholder="Nome completo" required><input name="phone" placeholder="WhatsApp" required><input name="email" type="email" placeholder="E-mail (opcional)"><textarea name="message" placeholder="Como podemos ajudar?"></textarea><button class="button button-dark">Enviar interesse <span>↗</span></button></form><div id="form-status"></div></div></div>`; document.querySelectorAll('.product-thumbnail').forEach(button=>button.onclick=()=>{document.querySelector('#product-main-image').src=button.dataset.image;document.querySelectorAll('.product-thumbnail').forEach(item=>item.classList.toggle('active',item===button));}); document.querySelector('#interest').onclick=()=>document.querySelector('#lead-modal').classList.remove('hidden'); document.querySelector('.modal-close').onclick=()=>document.querySelector('#lead-modal').classList.add('hidden'); document.querySelector('#lead-form').onsubmit=e=>submitLead(e,p); }
+async function product(){
+  const params=new URLSearchParams(location.search);
+  const requestedId=params.get('id')||sessionStorage.getItem('voltzia:selected-product-id');
+  if(requestedId&&!params.has('id')){params.set('id',requestedId);history.replaceState(null,'',`${location.pathname}?${params}${location.hash}`);}
+  sessionStorage.removeItem('voltzia:selected-product-id');
+  let p=null;
+  try{p=await getProductById(requestedId);}catch(error){console.error('Falha ao carregar o produto selecionado.',error);document.querySelector('#app').innerHTML=`${nav}<main class="page-shell"><h1>Não foi possível carregar o produto</h1><p>Verifique sua conexão e tente novamente.</p><a class="button button-dark" href="modelos.html">Voltar aos modelos</a></main>${footer}`;return;}
+  if(!p){document.querySelector('#app').innerHTML=`${nav}<main class="page-shell"><h1>Produto não encontrado</h1><p>Este produto pode não estar publicado ou o link está inválido.</p><a class="button button-dark" href="modelos.html">Voltar aos modelos</a></main>${footer}`;return;}
+  const colors=p.colors||[];
+  const gallery=[...new Set([...(p.images?.length?p.images:[p.image]),...colors.map(color=>color.image_url)].filter(Boolean))];
+  const consult='Consulte disponibilidade e condições';
+  const range=p.range&&p.range!=='—'?p.range:consult;
+  const speed=p.speed&&p.speed!=='—'?p.speed:consult;
+  const specifications=Object.entries(p.specs||{});
+  const colorStorageKey=`moby:selected-product-color:${p.id}`;
+  const requestedColorId=params.get('color_id')||sessionStorage.getItem(colorStorageKey);
+  let selectedColor=colors.find(color=>color.id===requestedColorId)||colors[0]||null;
+  const basePrice=p.price!=null&&Number.isFinite(Number(p.price))&&Number(p.price)>0?Number(p.price):null;
+  let selectedFinalPrice=basePrice;
+  const colorMarkup=colors.length?`<section class="product-color-select" aria-label="Seleção de cor"><h3>Escolha uma cor</h3><div class="product-color-swatches" role="group" aria-label="Cores disponíveis">${colors.map(color=>{const hex=/^#[0-9a-f]{6}$/i.test(color.hex_code||'')?color.hex_code:'#cccccc';return `<button type="button" class="product-color-swatch" data-color-id="${esc(color.id)}" aria-label="${esc(color.name)}" aria-pressed="false" title="${esc(color.name)}" style="--swatch-color:${hex}"></button>`;}).join('')}</div><p class="product-color-selection"><span>Cor selecionada:</span> <strong id="selected-color-name"></strong></p><small class="product-color-extra" id="selected-color-extra"></small></section>`:'';
+  document.querySelector('#app').innerHTML=`${nav}<main class="product-page"><a class="back-link" href="modelos.html">← Voltar para modelos</a><div class="product-layout"><div><div class="detail-image"><img id="product-main-image" src="${esc(selectedColor?.image_url||p.image)}" alt="${esc(p.name)}"><span class="image-label">${esc(p.model)}</span></div>${gallery.length>1?`<div class="product-thumbnails" aria-label="Imagens do produto">${gallery.map((url,index)=>`<button type="button" class="product-thumbnail ${url===(selectedColor?.image_url||p.image)?'active':''}" data-image="${esc(url)}" aria-label="Ver imagem ${index+1}"><img src="${esc(url)}" alt="${esc(p.name)} — imagem ${index+1}"></button>`).join('')}</div>`:''}</div><div class="detail-copy"><span class="eyebrow">${esc(p.category)} / ${esc(p.brand)}</span><h1>${esc(p.name)}<br><em>${esc(p.model)}</em></h1>${p.description?`<p class="lead">${esc(p.description)}</p>`:''}${colorMarkup}<div class="detail-price" id="detail-price">${money(basePrice)}${basePrice!=null?` <small>à vista</small>`:''}</div><div class="quick-specs"><div><strong>${esc(range)}</strong><span>autonomia</span></div><div><strong>${esc(speed)}</strong><span>velocidade máxima</span></div><div><strong>${(p.is_available??(p.stock>0))?'Disponível':'Indisponível'}</strong><span>em estoque</span></div></div><button class="button button-dark" id="interest">Tenho interesse nesta moto <span>↗</span></button><div class="specs"><h3>Parâmetros técnicos</h3>${specifications.length?specifications.map(([key,value])=>`<div><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join(''):`<p>${consult}</p>`}</div></div></div></main>${footer}<div class="modal hidden" id="lead-modal"><div class="modal-card"><button class="modal-close">×</button><span class="eyebrow">Vamos conversar</span><h2>Seu próximo movimento começa aqui.</h2><p>Deixe seus dados e um especialista entra em contato.</p><form id="lead-form"><input name="name" placeholder="Nome completo" required><input name="phone" placeholder="WhatsApp" required><input name="email" type="email" placeholder="E-mail (opcional)"><textarea name="message" placeholder="Como podemos ajudar?"></textarea><button class="button button-dark">Enviar interesse <span>↗</span></button></form><div id="form-status"></div></div></div>`;
+  const updateColorSelection=color=>{
+    selectedColor=color;
+    const extra=Number(color?.additional_price||0);
+    const finalPrice=basePrice==null?null:basePrice+extra;
+    selectedFinalPrice=finalPrice;
+    document.querySelector('#detail-price').innerHTML=`${money(finalPrice)}${finalPrice!=null?` <small>à vista</small>`:''}`;
+    const selectedName=document.querySelector('#selected-color-name');
+    const selectedExtra=document.querySelector('#selected-color-extra');
+    if(selectedName)selectedName.textContent=color?.name||'';
+    if(selectedExtra)selectedExtra.textContent=extra>0?`Adicional: ${money(extra)}`:'';
+    document.querySelectorAll('.product-color-swatch').forEach(button=>{const active=button.dataset.colorId===color?.id;button.classList.toggle('selected',active);button.setAttribute('aria-pressed',String(active));});
+    const image=document.querySelector('#product-main-image');
+    image.src=color?.image_url||p.image;
+    document.querySelectorAll('.product-thumbnail').forEach(button=>button.classList.toggle('active',button.dataset.image===(color?.image_url||p.image)));
+    if(color){sessionStorage.setItem(colorStorageKey,color.id);const next=new URL(location.href);next.searchParams.set('color_id',color.id);history.replaceState(null,'',next.href);}
+    return finalPrice;
+  };
+  document.querySelectorAll('.product-thumbnail').forEach(button=>button.onclick=()=>{document.querySelector('#product-main-image').src=button.dataset.image;document.querySelectorAll('.product-thumbnail').forEach(item=>item.classList.toggle('active',item===button));});
+  document.querySelectorAll('.product-color-swatch').forEach(button=>button.onclick=()=>{const color=colors.find(item=>item.id===button.dataset.colorId);if(color)updateColorSelection(color);});
+  updateColorSelection(selectedColor);
+  document.querySelector('#interest').onclick=()=>document.querySelector('#lead-modal').classList.remove('hidden');
+  document.querySelector('.modal-close').onclick=()=>document.querySelector('#lead-modal').classList.add('hidden');
+  document.querySelector('#lead-form').onsubmit=event=>submitLead(event,p,selectedColor,selectedFinalPrice);
+}
 
-async function submitLead(e,p){
+async function submitLead(e,p,color=null,finalPrice=null){
   e.preventDefault();
   const form=e.target,status=document.querySelector('#form-status'),data=Object.fromEntries(new FormData(form));
   if(!wa){status.textContent='O WhatsApp da loja ainda não foi configurado. Informe o número em Configurações > WhatsApp.';return;}
   const whatsappTab=window.open('about:blank','_blank');
   status.textContent='Registrando seu interesse…';
   try {
-    const result=await createLead({...data,product_id:p.id,product_name:p.name,source:'website'});
+    const colorDetails=color?`Cor: ${color.name}\nID da variação: ${color.id}\nAdicional da cor: ${money(color.additional_price)}\nPreço final: ${money(finalPrice)}`:`Preço final: ${money(finalPrice)}`;
+    const result=await createLead({...data,product_id:p.id,product_name:p.name,color_id:color?.id||null,source:'website'});
     const id=result.code||result.id||'NOVO';
     const productUrl=new URL(location.href);
     productUrl.searchParams.set('id',String(p.id));
-    const message=`Olá! Tenho interesse nesta moto.\n\nCliente: ${data.name}\nTelefone: ${data.phone}\nProduto: ${p.name}\nCódigo do produto: ${p.id}\nAtendimento: ${id}\nMensagem: ${data.message||'-'}\n\nAcesse o produto:\n${productUrl.href}`;
+    if(color)productUrl.searchParams.set('color_id',String(color.id));
+    const message=`Olá! Tenho interesse nesta moto.\n\nCliente: ${data.name}\nTelefone: ${data.phone}\nProduto: ${p.name}\nCódigo do produto: ${p.id}\n${colorDetails}\nAtendimento: ${id}\nMensagem: ${data.message||'-'}\n\nAcesse o produto:\n${productUrl.href}`;
     const whatsappUrl=`https://wa.me/${wa}?text=${encodeURIComponent(message)}`;
     status.innerHTML=`<strong>Interesse registrado.</strong><br>Seu atendimento é ${esc(id)}. <a href="${whatsappUrl}" target="_blank" rel="noopener">Abrir conversa no WhatsApp</a>`;
     if(whatsappTab)whatsappTab.location.href=whatsappUrl;

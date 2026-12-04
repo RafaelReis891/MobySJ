@@ -17,6 +17,25 @@ function getProductDisplayPrice(product) {
   return validProductPrice(product.promotional_price) ?? validProductPrice(product.price);
 }
 
+function mapProductColors(colors = [], activeOnly = true) {
+  return (colors || [])
+    .filter(color => !activeOnly || color?.is_active !== false)
+    .slice()
+    .sort((a, b) => Number(a.sort_order || 0) - Number(b.sort_order || 0) || String(a.id).localeCompare(String(b.id)));
+}
+
+const missingProductColorsSchema = error => ['PGRST200', 'PGRST205', '42P01'].includes(error?.code);
+
+async function loadProductColors(supabase, productId) {
+  const { data, error } = await supabase.from('product_colors').select('*')
+    .eq('product_id', productId).order('sort_order').order('id');
+  if (error) {
+    if (missingProductColorsSchema(error)) return [];
+    throw error;
+  }
+  return data || [];
+}
+
 let publicAvailabilityCache;
 let publicAvailabilityCachedAt = 0;
 let publicAvailabilityRequest;
@@ -63,7 +82,8 @@ function mapPublicProduct(p, isAvailable = false) {
     is_available: Boolean(isAvailable),
     images: [...new Set((p.product_images || []).slice().sort((a, b) => Number(b.is_primary) - Number(a.is_primary) || a.sort_order - b.sort_order).map(image => image.public_url).filter(Boolean))],
     image: p.product_images?.find(image => image.is_primary)?.public_url || p.product_images?.[0]?.public_url || 'assets/images/product-placeholder.jpg',
-    specs: specifications
+    specs: specifications,
+    colors: mapProductColors(p.product_colors)
   };
 }
 
@@ -177,6 +197,7 @@ export async function getProductById(id) {
     .eq('id', id).eq('is_active', true).eq('is_published', true).maybeSingle();
   if (error) throw error;
   if (!data) return null;
+  data.product_colors = await loadProductColors(supabase, id);
   const availability = await getPublicAvailability(id);
   return mapPublicProduct(data, availability.get(id) || false);
 }
@@ -234,7 +255,61 @@ export async function getAdminProductById(id) {
   const {data,error}=await supabase.from('products').select('*,categories(id,name),brands(id,name),product_images(*),product_specifications(*),inventory(*)').eq('id',id).maybeSingle();
   if(error)throw error;
   if(!data)return null;
-  return {...data,product_specifications:[...(data.product_specifications||[])].sort((a,b)=>a.sort_order-b.sort_order),category:data.categories?.name||'—',brand:data.brands?.name||'—',stock:data.inventory?.quantity||0,image:data.product_images?.find(image=>image.is_primary)?.public_url||data.product_images?.[0]?.public_url||''};
+  data.product_colors=await loadProductColors(supabase,id);
+  return {...data,product_specifications:[...(data.product_specifications||[])].sort((a,b)=>a.sort_order-b.sort_order),product_colors:mapProductColors(data.product_colors,false),category:data.categories?.name||'—',brand:data.brands?.name||'—',stock:data.inventory?.quantity||0,image:data.product_images?.find(image=>image.is_primary)?.public_url||data.product_images?.[0]?.public_url||''};
+}
+
+export async function saveProductColors(productId, colors) {
+  const supabase = await getSupabase();
+  const normalized = (colors || []).map((color, sort_order) => {
+    const name = String(color.name || '').trim();
+    const hex_code = String(color.hex_code || '').trim();
+    const additional_price = Number(color.additional_price || 0);
+    const image_url = String(color.image_url || '').trim() || null;
+    if (!name) throw new Error('Informe o nome de cada cor cadastrada.');
+    if (!/^#[0-9a-f]{6}$/i.test(hex_code)) throw new Error(`Código hexadecimal inválido para a cor ${name}.`);
+    if (!Number.isFinite(additional_price) || additional_price < 0) throw new Error(`O adicional da cor ${name} não pode ser negativo.`);
+    if (image_url) {
+      let parsed;
+      try { parsed = new URL(image_url); } catch { throw new Error(`URL de imagem inválida para a cor ${name}.`); }
+      if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Use URLs http:// ou https:// nas imagens das cores.');
+    }
+    const row = { product_id: productId, name, hex_code, image_url, additional_price, is_active: color.is_active === true, sort_order };
+    if (color.id) row.id = color.id;
+    return row;
+  });
+  const names = normalized.map(color => color.name.toLocaleLowerCase('pt-BR'));
+  if (new Set(names).size !== names.length) throw new Error('Cada cor deve ter um nome único neste produto.');
+
+  const { data: current, error: currentError } = await supabase.from('product_colors').select('id').eq('product_id', productId);
+  if (currentError) {
+    if (normalized.length === 0 && missingProductColorsSchema(currentError)) return [];
+    if (missingProductColorsSchema(currentError)) throw new Error('Aplique a migration 012_product_colors.sql no Supabase antes de cadastrar cores.');
+    throw currentError;
+  }
+  const currentIds = new Set((current || []).map(color => color.id));
+  const requestedIds = normalized.map(color => color.id).filter(Boolean);
+  if (requestedIds.some(id => !currentIds.has(id))) throw new Error('Uma das cores não pertence a este produto. Recarregue o cadastro e tente novamente.');
+  const keepIds = new Set(normalized.map(color => color.id).filter(Boolean));
+  const removedIds = (current || []).map(color => color.id).filter(id => !keepIds.has(id));
+  if (removedIds.length) {
+    const { error } = await supabase.from('product_colors').delete().in('id', removedIds);
+    if (error) throw error;
+  }
+  const updates = normalized.filter(color => color.id);
+  const inserts = normalized.filter(color => !color.id).map(({ id, ...color }) => color);
+  for (const color of updates) {
+    const { id, ...values } = color;
+    const { error } = await supabase.from('product_colors').update(values).eq('id', id).eq('product_id', productId);
+    if (error) throw error;
+  }
+  let inserted = [];
+  if (inserts.length) {
+    const { data, error } = await supabase.from('product_colors').insert(inserts).select('*');
+    if (error) throw error;
+    inserted = data || [];
+  }
+  return mapProductColors([...updates, ...inserted], false);
 }
 
 export async function getProductOptions() {
